@@ -1,0 +1,30 @@
+{
+  "version": 2,
+  "source_file": "/Volumes/WD_BLACK_b/experiment/cross_modal_re/data/II_Pleth_ABP/merged_data.npy",
+  "source_sha256": "c082e6e793536b0cd2605ecae9be8ef633b12edf5686725b8e4297c65635fb17",
+  "source_split": "train",
+  "training_data_available": true,
+  "n_source_windows": 24270,
+  "channel": "PPG (index 1)",
+  "duration_s": 10,
+  "num_samples": 512,
+  "target_mean": 0.48397159576416016,
+  "target_std": 0.1517200469970703,
+  "target_q01": 0.24737513065338135,
+  "target_q99": 0.75423264503479,
+  "split": {
+    "method": "intra",
+    "seed": 42,
+    "train_ratio": 0.8,
+    "val_ratio": 0.1,
+    "test_ratio": 0.1,
+    "n_train": 24270,
+    "n_val": 3034,
+    "n_test": 3034
+  },
+  "saved_test_ecg_ppg_max_abs_diff": 0.0,
+  "preprocessing": "No per-window PPG normalization or extra filtering; scipy.signal.resample 624 -> 512, float32.",
+  "training_loader_git_commit": "4db458a4474dd6568faecda7fc231504c8ec21b9",
+  "training_loader_path": "Dt.py:load_data_fold_meta + random_split",
+  "provenance": "Training-only amplitude statistics. Reconstructed split validated against saved Test_data.npy ECG and PPG."
+}

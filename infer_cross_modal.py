@@ -4,7 +4,7 @@
     - 权重由MIMIC-IV-waveform数据集训练得到。
     - 本脚本支持 PPG → ECG / ABP / 两者，以及 ECG + PPG → ABP。
     - data/II_Pleth_ABP 为 MIMIC-IV-waveform 的测试集，包含同步的 ECG、PPG、ABP 波形及 metadata。
-    - data/hwd 为相机 rPPG 的跨来源输入适配，可生成 ECG、ABP；该数据没有同步真值。
+    - data/hwd 为相机 rPPG 的跨来源输入适配，可生成 ECG、ABP；本单样本入口不读取参考真值。
       输出心率、血压是从模型生成波形提取的估计值，适配不等于已验证的泛化性能。
 
 输入输出的时长与采样规格：
@@ -24,7 +24,9 @@
 幅值与 metadata：
     - 训练 ECG、PPG 保留源数据幅值，没有逐段 Min-Max / Z-score；ECG 源单位为 mV。
       训练 ABP 除以 100；本脚本将重建 ABP 乘回 100，以 mmHg 保存并提取血压。
-      hwd 的 rPPG 另做逐片段 Min-Max 到 [0, 1]，这是新增的输入适配步骤。
+      hwd 默认使用冻结的训练 PPG 参考分位数作正向线性幅值映射。
+      参考来自原始 merged_data.npy 按原代码恢复的训练划分，不使用测试集统计。
+      --ppg-normalization minmax 可恢复旧版逐片段 [0, 1] 缩放。
     - metadata 顺序为 [时间 sin, 时间 cos, 归一化年龄, 性别]，时间取本地整数小时。
       原训练年龄范围为 26–91 岁；本脚本将越界年龄限制在边界，男 1 / 女 0。
 
@@ -50,6 +52,12 @@
         II_Pleth_ABP 不重新截取，仅据此设置时间轴及 HR/BP 提取采样率。
     --ppg-column {raw,filtered}
         仅 hwd 使用，读取 CSV 的哪一列作为 rPPG，默认 filtered。
+    --ppg-normalization {minmax,reference_quantile}
+        仅 hwd 使用，默认 reference_quantile：将片段 1%/99% 分位数线性映射至
+        config/rppg_reference_profile.json 中冻结的训练 PPG 参考值，不截断幅值。
+        minmax 恢复旧版 [0, 1] 缩放。
+    --ppg-reference-profile PATH
+        覆盖默认训练幅值参考 JSON；不需要在推理时访问原始参考数据。
     --known-modality {PPG,ECG_PPG}
         模型输入，默认 PPG；ECG_PPG 表示依次输入 ECG、PPG。hwd 仅支持 PPG。
     --target-modality {ECG,ABP,both}
@@ -93,7 +101,7 @@
 
 默认权重：checkpoints/II_Pleth_ABP/model.pth（hwd 复用此权重）。
 默认输出：output/<task>/single_sample/，包含重建 .npy、波形 .png 和合并统计 *_stats.json。
-统计中 hr 为心率及差值，bp 为 SBP/DBP 及误差；hwd 没有真实 ECG/ABP，不能计算相应真值误差。
+统计中 hr 为心率及差值，bp 为 SBP/DBP 及误差；单样本 hwd 不读取真实目标，成对 ECG 对照请用 scripts/evaluate_hwd.py。
 """
 
 import argparse
@@ -110,6 +118,7 @@ import yaml
 from model.BioCross import TripleVAE_cmeta3_fft
 import utils.metrics as metrics
 from utils.phenotype import caculate_abp_phenotype, calculate_heart_rate
+from utils.rppg_adapter import normalize_rppg, DEFAULT_PROFILE
 
 TARGET_MODALITIES = {'ECG': ('ECG',), 'ABP': ('ABP',), 'both': ('ECG', 'ABP')}
 
@@ -137,12 +146,14 @@ def load_single_sample(args, num_samples):
         end = args.start + args.duration
         if args.start < 0 or time[-1] + dt < end - 1e-3:
             raise ValueError('所选记录不足以截取指定的 start / duration。')
-        ppg = wave[args.ppg_column][(time >= args.start) & (time < end)]
+        ppg_full = wave[args.ppg_column]
+        ppg = ppg_full[(time >= args.start) & (time < end)]
         if len(ppg) < 2 or not np.isfinite(ppg).all():
             raise ValueError('所选 PPG 片段过短或包含非有限值。')
         ppg = resample(ppg, num_samples)
-        # rPPG 幅值无物理单位，缩放到 [0, 1]，便于与训练 PPG 对接。
-        ppg = (ppg - ppg.min()) / max(np.ptp(ppg), 1e-8)
+        # 默认使用冻结的训练 PPG 分位数；Min-Max 仅用于显式复现旧方案。
+        ppg = normalize_rppg(ppg, getattr(args, 'ppg_normalization', 'reference_quantile'),
+                             getattr(args, 'ppg_reference_profile', None))
         x = ppg[None, None, :]
         with path.with_name('summary.json').open(encoding='utf-8') as f:
             summary = json.load(f)
@@ -161,7 +172,7 @@ def load_single_sample(args, num_samples):
             phase = 2 * np.pi * timestamp.hour / 24
             age_norm = (args.age - age_min) / (age_max - age_min)
             meta = np.array([[np.sin(phase), np.cos(phase), age_norm, args.gender]])
-        target = None  # 没有同步的目标信号真值，不计算重建误差。
+        target = None  # 此单样本入口不读取参考目标；成对评估使用 scripts/evaluate_hwd.py。
         print(f'Record: {path.parent.name}, window: {args.start:g}-{end:g} s')
     else:
         data = np.load(data_dir / 'Test_data.npy', mmap_mode='r')
@@ -342,6 +353,11 @@ def main(args):
         time_label, time_tag = f'{hour:02d}:00 (hour only)', f'hour{hour:02d}'
     sample_info = f'Age: {age_label} | Sex: {gender} | Window start: {time_label}'
     sample_name = f'{args.record or args.sample_index}_{args.start:g}s_{args.duration:g}s'
+    if args.task == 'hwd':
+        if args.ppg_normalization != 'minmax':
+            sample_name += f'_{args.ppg_normalization}'
+        if args.ppg_column != 'filtered':
+            sample_name += f'_{args.ppg_column}'
     prefix = foldername / f'{sample_name}_{args.known_modality}_to_{target_name}_age{age_tag}_{gender}_{time_tag}'
     for index, name in enumerate(TARGET_MODALITIES[args.target_modality]):
         output_prefix = foldername / f'{sample_name}_{args.known_modality}_to_{name.lower()}_age{age_tag}_{gender}_{time_tag}'
@@ -400,8 +416,19 @@ def main(args):
         }
         if all('bpm' in sources[key] for key in ('ppg', 'reconstructed_ecg')):
             heart_rates['reconstructed_minus_ppg_bpm'] = sources['reconstructed_ecg']['bpm'] - sources['ppg']['bpm']
+    stats = {'hr': heart_rates, 'bp': blood_pressure}
+    if args.task == 'hwd':
+        stats['input_preprocessing'] = {
+            'ppg_column': args.ppg_column,
+            'normalization': args.ppg_normalization,
+            'reference_profile': str(args.ppg_reference_profile or DEFAULT_PROFILE),
+            'input_mean': float(x.mean()), 'input_std': float(x.std(unbiased=False)),
+        }
+        if args.ppg_normalization != 'minmax':
+            with Path(args.ppg_reference_profile or DEFAULT_PROFILE).open(encoding='utf-8') as profile_file:
+                stats['input_preprocessing']['reference_calibration'] = json.load(profile_file)
     with open(f'{prefix}_stats.json', 'w', encoding='utf-8') as f:
-        json.dump({'hr': heart_rates, 'bp': blood_pressure}, f, ensure_ascii=False, indent=2, allow_nan=False)
+        json.dump(stats, f, ensure_ascii=False, indent=2, allow_nan=False)
     # 合并文件保存成功后，清理同一条结果的旧版独立统计文件。
     for suffix in ('hr', 'bp'):
         Path(f'{prefix}_{suffix}.json').unlink(missing_ok=True)
@@ -423,6 +450,9 @@ if __name__ == '__main__':
     parser.add_argument('--start', type=float, default=0., help='hwd 截取起点，单位秒，相对于 CSV 起点')
     parser.add_argument('--duration', type=float, default=10., help='片段时长（秒）；II_Pleth_ABP 用于时间轴和 HR/BP 采样率，不重新截取')
     parser.add_argument('--ppg-column', choices=['raw', 'filtered'], default='filtered')
+    parser.add_argument('--ppg-normalization', choices=['minmax', 'reference_quantile'], default='reference_quantile',
+                        help='hwd 幅值适配；默认 reference_quantile 匹配训练参考，minmax 复现旧方案')
+    parser.add_argument('--ppg-reference-profile', help='hwd 幅值参考 JSON；默认 config/rppg_reference_profile.json')
     parser.add_argument('--known-modality', choices=['PPG', 'ECG_PPG'], default='PPG')
     parser.add_argument('--target-modality', choices=['ECG', 'ABP', 'both'],
                         help='重建目标；both 同时输出 ECG 和 ABP；默认 PPG → ECG、ECG_PPG → ABP')
